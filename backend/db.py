@@ -23,9 +23,10 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
 
 
@@ -77,6 +78,9 @@ CREATE TABLE IF NOT EXISTS rule_shadows(
   kind TEXT NOT NULL,
   percent INTEGER NOT NULL DEFAULT 0,
   cohort_id INTEGER REFERENCES cohorts(id),
+  member_hit INTEGER NOT NULL DEFAULT 0,
+  subject_key TEXT,
+  write_path TEXT NOT NULL DEFAULT 'shadow',
   status TEXT NOT NULL,
   created_at REAL NOT NULL,
   created_by TEXT NOT NULL
@@ -161,7 +165,16 @@ CREATE TABLE IF NOT EXISTS contention_marks(
   lock_key TEXT NOT NULL,
   loser TEXT NOT NULL,
   winner TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS write_path_seals(
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  on_duty TEXT NOT NULL,
+  sealed_at REAL NOT NULL,
+  PRIMARY KEY(scope, scope_id)
 );
 CREATE TABLE IF NOT EXISTS rollout_schedules(
   id INTEGER PRIMARY KEY,
@@ -279,8 +292,28 @@ def seed(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO experiment_bridge_stub(id, note) VALUES(1, ?)", ("实验平台桥接空桩未接通",))
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def upgrade_schema(conn: sqlite3.Connection) -> None:
+    """对既有库做增量迁移；已在 SCHEMA 中建的库为幂等空操作。"""
+    if "reason" not in _columns(conn, "contention_marks"):
+        conn.execute(
+            "ALTER TABLE contention_marks ADD COLUMN reason TEXT NOT NULL DEFAULT ''"
+        )
+    for col, ddl in (
+        ("member_hit", "ALTER TABLE rule_shadows ADD COLUMN member_hit INTEGER NOT NULL DEFAULT 0"),
+        ("subject_key", "ALTER TABLE rule_shadows ADD COLUMN subject_key TEXT"),
+        ("write_path", "ALTER TABLE rule_shadows ADD COLUMN write_path TEXT NOT NULL DEFAULT 'shadow'"),
+    ):
+        if col not in _columns(conn, "rule_shadows"):
+            conn.execute(ddl)
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        upgrade_schema(conn)
         seed(conn)
         conn.commit()

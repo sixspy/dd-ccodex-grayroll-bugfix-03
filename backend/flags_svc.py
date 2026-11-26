@@ -10,6 +10,7 @@ from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect
 from models import FLAG_STATUS_LABEL
+from policies import member_snapshot_state
 from validators import require_flag_key, require_str
 
 router = APIRouter(prefix="/api/flags", tags=["flags"])
@@ -37,10 +38,20 @@ def get_flag(flag_id: int, authorization: str | None = Header(default=None)):
     current_user(authorization)
     with connect() as conn:
         row = conn.execute("SELECT * FROM flags WHERE id=?", (flag_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, detail="开关不存在")
-    d = dict(row)
-    d["status_label"] = FLAG_STATUS_LABEL.get(d["status"], d["status"])
+        if not row:
+            raise HTTPException(404, detail="开关不存在")
+        d = dict(row)
+        d["status_label"] = FLAG_STATUS_LABEL.get(d["status"], d["status"])
+        rules = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM flag_rules WHERE flag_id=? AND official=1", (flag_id,)
+            ).fetchall()
+        ]
+        d["rules"] = [
+            {**r, **member_snapshot_state(conn, flag_id, r["env_id"], r["cohort_id"])}
+            for r in rules
+        ]
     return d
 
 

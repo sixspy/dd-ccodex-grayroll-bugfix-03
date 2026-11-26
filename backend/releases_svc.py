@@ -10,7 +10,16 @@ from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect
 from locks import acquire, release
-from policies import assert_flag_publishable, assert_not_killed_or_allow_kill, describe_path
+from policies import (
+    WRITE_OFFICIAL,
+    WRITE_SHADOW,
+    assert_flag_publishable,
+    assert_not_killed_or_allow_kill,
+    describe_path,
+    ensure_on_duty_path,
+    guard_official_member_write,
+    switch_on_duty_path,
+)
 from validators import require_int, require_percent, require_rule_kind, require_str
 
 router = APIRouter(prefix="/api/releases", tags=["releases"])
@@ -74,6 +83,7 @@ def publish(body: PublishIn, authorization: str | None = Header(default=None)):
                 raise HTTPException(404, detail="人群不存在")
             now = time.time()
             if body.use_shadow:
+                ensure_on_duty_path(conn, "flag_release", f"{fid}:{eid}", WRITE_SHADOW, user["username"])
                 cur = conn.execute(
                     "INSERT INTO release_shadows(flag_id, env_id, summary, kind, percent, cohort_id, status, created_at, created_by) "
                     "VALUES(?,?,?,?,?,?,?,?,?)",
@@ -88,6 +98,9 @@ def publish(body: PublishIn, authorization: str | None = Header(default=None)):
             old = conn.execute(
                 "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
             ).fetchone()
+            # 先封口判定，再落当班痕：被拒的偏航请求不得留下封死记录。
+            guard_official_member_write(conn, fid, eid, body.cohort_id)
+            ensure_on_duty_path(conn, "flag_release", f"{fid}:{eid}", WRITE_OFFICIAL, user["username"])
             ver = (old["version"] + 1) if old else 1
             if old:
                 conn.execute("DELETE FROM flag_rules WHERE id=?", (old["id"],))
@@ -128,6 +141,7 @@ def promote_release_shadow(shadow_id: int, authorization: str | None = Header(de
             fl = conn.execute("SELECT * FROM flags WHERE id=?", (fid,)).fetchone()
             assert_flag_publishable(fl["status"])
             assert_not_killed_or_allow_kill(fl["status"])
+            guard_official_member_write(conn, fid, eid, sh["cohort_id"])
             now = time.time()
             old = conn.execute(
                 "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
@@ -147,6 +161,7 @@ def promote_release_shadow(shadow_id: int, authorization: str | None = Header(de
             )
             rid = cur.lastrowid
             conn.execute("UPDATE release_shadows SET status='promoted' WHERE id=?", (shadow_id,))
+            switch_on_duty_path(conn, "flag_release", f"{fid}:{eid}", WRITE_OFFICIAL, user["username"])
             if fl["status"] in ("draft", "killed"):
                 conn.execute("UPDATE flags SET status='active' WHERE id=?", (fid,))
             write_history(conn, user["username"], "release_promote", f"影子升正 v{ver}", flag_id=fid, env_id=eid)

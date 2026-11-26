@@ -10,7 +10,15 @@ from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect
 from locks import acquire, release
-from policies import assert_not_killed_or_allow_kill, describe_path
+from policies import (
+    WRITE_OFFICIAL,
+    WRITE_SHADOW,
+    assert_not_killed_or_allow_kill,
+    describe_path,
+    ensure_on_duty_path,
+    member_snapshot_state,
+    switch_on_duty_path,
+)
 from validators import require_int, require_str
 
 router = APIRouter(prefix="/api/kill", tags=["kill"])
@@ -49,6 +57,7 @@ def kill_switch(body: KillIn, authorization: str | None = Header(default=None)):
             assert_not_killed_or_allow_kill(fl["status"], for_kill=True)
             now = time.time()
             if body.use_shadow:
+                ensure_on_duty_path(conn, "flag_kill", f"{fid}:{eid}", WRITE_SHADOW, user["username"])
                 cur = conn.execute(
                     "INSERT INTO kill_shadows(flag_id, env_id, reason, status, created_at, created_by) VALUES(?,?,?,?,?,?)",
                     (fid, eid, reason, "open", now, user["username"]),
@@ -59,6 +68,7 @@ def kill_switch(body: KillIn, authorization: str | None = Header(default=None)):
                 conn.commit()
                 return {"mode": "shadow", "id": sid}
             # 甲：正式熔断
+            ensure_on_duty_path(conn, "flag_kill", f"{fid}:{eid}", WRITE_OFFICIAL, user["username"])
             old = conn.execute(
                 "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
             ).fetchone()
@@ -116,6 +126,7 @@ def promote_kill_shadow(shadow_id: int, authorization: str | None = Header(defau
             )
             kid = cur.lastrowid
             conn.execute("UPDATE kill_shadows SET status='promoted' WHERE id=?", (shadow_id,))
+            switch_on_duty_path(conn, "flag_kill", f"{fid}:{eid}", WRITE_OFFICIAL, user["username"])
             write_history(conn, user["username"], "kill_promote", sh["reason"], flag_id=fid, env_id=eid)
             write_audit(conn, user["username"], "kill_promote", "kill_event", kid, f"from_shadow={shadow_id}")
             conn.commit()
